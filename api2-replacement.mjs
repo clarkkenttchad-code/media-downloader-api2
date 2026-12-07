@@ -15,13 +15,18 @@
 // segment count, and writing the playlist text that points at those
 // files. No media work, no decryption, no relaying.
 //
+// .m3u8 inputs (PW's newer "auth-new" player serves a signed HLS master
+// playlist instead of master.mpd for some lectures) take a second path:
+// follow master -> media playlist, rewrite every URI absolute, and sign
+// query-less CloudFront URLs with the master's signature query.
+//
 // Request contract (mirrors what the license server sends, see
 // server.mjs signRequest + the /api/extract upstream call):
 //   POST / | /extract | /api/extract
 //   Headers: X-Device-ID, X-Timestamp,
 //            X-Signature = HMAC-SHA256 hex of (secret + deviceId + timestamp)
 //                          keyed with the secret
-//   Body:    {"payload": "<base64 of JSON {\"url\": \"<signed master.mpd URL>\", \"quality\": \"720\"}>"}
+//   Body:    {"payload": "<base64 of JSON {\"url\": \"<signed master.mpd or master.m3u8 URL>\", \"quality\": \"720\"}>"}
 //   Success: {"authorized":true,"link":"<PUBLIC_BASE>/files/playlist_<uuid>_<quality>_<expiry>.m3u8"}
 //   Failure: HTTP 200 {"authorized":false,"reason":"<short plain reason>"}
 //            — NEVER an error string in the `link` field (that was the old
@@ -177,13 +182,159 @@ async function buildOwl(signedUrl, quality) {
 }
 
 // ---------------------------------------------------------------------------
+// HLS (.m3u8) input path — PW's newer "auth-new" player serves a signed
+// HLS master playlist instead of master.mpd for some lectures:
+//   https://<host>/web/sdk/auth-new/prod/master.m3u8?Signature=...&Policy=...
+// The old api2's behavior on this input is unknown; this path does the
+// honest thing: follow the master -> media playlist, rewrite every URI
+// absolute, and sign query-less CloudFront URLs with the master's
+// signature query. No media work, no decryption.
+// ---------------------------------------------------------------------------
+
+class HlsError extends Error {}
+
+async function fetchText(url, what) {
+  let resp;
+  try {
+    resp = await fetch(url, {
+      headers: { "User-Agent": UA },
+      signal: AbortSignal.timeout(30000),
+    });
+  } catch (err) {
+    throw new HlsError(`${what} fetch failed: ${err.message}`);
+  }
+  if (!resp.ok) throw new HlsError(`${what} fetch failed (HTTP ${resp.status})`);
+  return resp.text();
+}
+
+function parseMasterVariants(text) {
+  const lines = text.split(/\r?\n/);
+  const variants = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line.startsWith("#EXT-X-STREAM-INF")) continue;
+    const res = /RESOLUTION=(\d+)x(\d+)/.exec(line);
+    let j = i + 1;
+    while (j < lines.length && lines[j].trim() === "") j++;
+    if (j >= lines.length) continue;
+    const uri = lines[j].trim();
+    if (!uri || uri.startsWith("#")) continue;
+    variants.push({ height: res ? Number(res[2]) : null, uri });
+  }
+  return variants;
+}
+
+function pickVariant(variants, quality) {
+  const wanted = parseInt(String(quality), 10) || 0;
+  const withRes = variants.filter((v) => v.height !== null);
+  if (withRes.length) {
+    const exact = withRes.find((v) => v.height === wanted);
+    if (exact) return exact;
+    const below = withRes.filter((v) => v.height < wanted);
+    if (below.length) return below.reduce((a, b) => (b.height > a.height ? b : a));
+    return withRes.reduce((a, b) => (b.height < a.height ? b : a));
+  }
+  // No RESOLUTION anywhere: URI containing the requested quality as a
+  // standalone number, else the first variant.
+  const numRe = new RegExp(`(^|\\D)${wanted}(\\D|$)`);
+  return variants.find((v) => numRe.test(v.uri)) || variants[0] || null;
+}
+
+function absolutizeUri(uri, base) {
+  try {
+    return new URL(uri, base).toString();
+  } catch {
+    return uri;
+  }
+}
+
+// Append the master playlist's signature query to a query-less
+// CloudFront URL; leave URLs that already carry a query untouched.
+function signPlaylistUrl(abs, masterQuery, masterHost) {
+  let u;
+  try {
+    u = new URL(abs);
+  } catch {
+    return abs;
+  }
+  if (u.search) return abs;
+  const isCloudFront =
+    u.hostname.endsWith(".cloudfront.net") || u.hostname === masterHost;
+  if (!isCloudFront || !masterQuery) return abs;
+  u.search = masterQuery;
+  return u.toString();
+}
+
+function rewriteMediaPlaylist(text, mediaUrl, masterQuery, masterHost) {
+  const lines = text.split(/\r?\n/);
+  const out = lines.map((line) => {
+    if (line.includes('URI="')) {
+      return line.replace(/URI="([^"]*)"/g, (_m, uri) => {
+        const abs = absolutizeUri(uri, mediaUrl);
+        return `URI="${signPlaylistUrl(abs, masterQuery, masterHost)}"`;
+      });
+    }
+    if (line.startsWith("#") || line.trim() === "") return line;
+    const abs = absolutizeUri(line.trim(), mediaUrl);
+    return signPlaylistUrl(abs, masterQuery, masterHost);
+  });
+  return out.join("\n");
+}
+
+async function buildHls(inputUrl, quality) {
+  let master;
+  try {
+    master = new URL(inputUrl);
+  } catch {
+    throw new HlsError("invalid playlist URL");
+  }
+  const masterQuery = master.search.slice(1);
+  const masterText = await fetchText(inputUrl, "Playlist");
+  let mediaText;
+  let mediaUrl;
+  let pickedHeight = null;
+  if (masterText.includes("#EXT-X-STREAM-INF")) {
+    const variants = parseMasterVariants(masterText);
+    if (!variants.length) throw new HlsError("no variants in master playlist");
+    const picked = pickVariant(variants, quality);
+    if (!picked) throw new HlsError("no variant in master playlist");
+    pickedHeight = picked.height;
+    mediaUrl = new URL(picked.uri, master).toString();
+    mediaText = await fetchText(mediaUrl, "Variant playlist");
+  } else {
+    mediaText = masterText;
+    mediaUrl = inputUrl;
+  }
+  const rewritten = rewriteMediaPlaylist(
+    mediaText,
+    mediaUrl,
+    masterQuery,
+    master.hostname,
+  );
+  const segments = (rewritten.match(/#EXTINF/g) || []).length;
+  const id = crypto
+    .createHash("sha256")
+    .update(inputUrl)
+    .digest("hex")
+    .slice(0, 16);
+  const pickedQuality =
+    pickedHeight !== null
+      ? String(pickedHeight)
+      : String(parseInt(String(quality), 10) || quality);
+  return { playlist: rewritten, quality: pickedQuality, segments, uuid: id };
+}
+
+// ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-function logExtract({ authorized, quality, segments, reason }) {
+function logExtract({ authorized, kind, path, quality, segments, reason }) {
   const line = {
     ts: new Date().toISOString(),
     authorized,
+    ...(kind ? { kind } : {}),
+    // `path` is the input URL's pathname only — never the query string.
+    ...(path ? { path } : {}),
     ...(quality !== undefined ? { quality } : {}),
     ...(segments !== undefined ? { segments } : {}),
     ...(reason ? { reason } : {}),
@@ -301,9 +452,36 @@ async function handleExtract(req, res) {
     return;
   }
 
+  // Branch on the input URL shape. The .mpd (Owl) path is unchanged;
+  // .m3u8 inputs (PW's newer "auth-new" player) take the HLS path.
+  let inputKind = "other";
+  let inputPath = "";
   try {
-    const { folder, query, uuid } = splitSignedMpd(url);
-    const result = await buildOwl(url, quality);
+    inputPath = new URL(url).pathname;
+    if (inputPath.endsWith("/master.mpd")) inputKind = "mpd";
+    else if (inputPath.endsWith(".m3u8")) inputKind = "m3u8";
+  } catch {
+    inputPath = "";
+  }
+  if (inputKind === "other") {
+    const reason = inputPath
+      ? `unexpected manifest path: ${inputPath}`
+      : "invalid manifest URL";
+    sendJson(res, 200, { authorized: false, reason });
+    logExtract({ authorized: false, kind: inputKind, path: inputPath, quality, reason });
+    return;
+  }
+
+  try {
+    let result;
+    let query;
+    if (inputKind === "mpd") {
+      query = splitSignedMpd(url).query;
+      result = await buildOwl(url, quality);
+    } else {
+      query = new URL(url).search.slice(1);
+      result = await buildHls(url, quality);
+    }
     const expiry =
       expiryFromQuery(query) || Math.floor(Date.now() / 1000) + 300;
     const filename = `playlist_${result.uuid}_${result.quality}_${expiry}.m3u8`;
@@ -317,13 +495,15 @@ async function handleExtract(req, res) {
       authorized: true,
       link: `${base.replace(/\/$/, "")}/files/${filename}`,
     });
-    logExtract({ authorized: true, quality: result.quality, segments: result.segments });
+    logExtract({ authorized: true, kind: inputKind, path: inputPath, quality: result.quality, segments: result.segments });
   } catch (err) {
     // Conversion failure: plain reason, NEVER an error string in `link`.
     const reason =
-      err instanceof OwlError ? err.message : `conversion failed: ${err.message}`;
+      err instanceof OwlError || err instanceof HlsError
+        ? err.message
+        : `conversion failed: ${err.message}`;
     sendJson(res, 200, { authorized: false, reason });
-    logExtract({ authorized: false, quality, reason });
+    logExtract({ authorized: false, kind: inputKind, path: inputPath, quality, reason });
   }
 }
 
